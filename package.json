@@ -1,0 +1,21 @@
+{
+  "name": "pi-thinking-zh",
+  "version": "1.0.0",
+  "description": "思维链自动翻译为简体中文，并在 Pi Web 思考卡片提供中文/原文切换按钮与插件设置面板",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "thinking",
+    "translate",
+    "chinese"
+  ],
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "./extension.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.6.0"
+  }
+}

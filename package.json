@@ -1,7 +1,7 @@
 {
   "name": "pi-thinking-zh",
-  "version": "1.1.0",
-  "description": "自用扩展合集：思维链自动译中（含 Pi Web 设置面板）+ token 用量看板（/usage-report）。包名保留 pi-thinking-zh 以兼容 Pi Web 设置面板的插件匹配",
+  "version": "1.2.1",
+  "description": "自用扩展合集：思考链自动译中（扩展内完成，Pi Web / TUI 通用）+ token 用量看板（/usage-report）",
   "keywords": [
     "pi-package",
     "pi-extension",

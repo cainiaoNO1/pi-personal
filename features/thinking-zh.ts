@@ -29,11 +29,23 @@ export interface ThinkingZhModelRef {
   modelId: string;
 }
 
+export interface BilibiliConfig {
+  baseUrl: string;
+  /** Index-Translate-2B / 9B / 35B-A3B */
+  model: string;
+  targetLang: string;
+}
+
+/** bilibili = Index-Translate 免费公网 API；pi = 用 pi 里配置的 provider 模型 */
+export type TranslatorKind = "bilibili" | "pi";
+
 export interface ThinkingZhConfig {
   enabled: boolean;
+  translator: TranslatorKind;
+  bilibili: BilibiliConfig;
   model: ThinkingZhModelRef | null;
   extraPrompt: string;
-  /** 翻译请求的思考等级（模型支持才生效） */
+  /** 翻译请求的思考等级（模型支持才生效，仅 pi 模式） */
   thinkingLevel: ThinkingLevel;
   /** 单次翻译请求的超时，毫秒 */
   timeoutMs: number;
@@ -55,12 +67,30 @@ const DEFAULT_MODEL: ThinkingZhModelRef = {
 
 const DEFAULTS: ThinkingZhConfig = {
   enabled: true,
+  translator: "bilibili",
+  bilibili: {
+    baseUrl: "https://index-translate.bilibili.com/v1",
+    model: "Index-Translate-35B-A3B",
+    targetLang: "zh",
+  },
   model: DEFAULT_MODEL,
   extraPrompt: "",
   thinkingLevel: "off",
   timeoutMs: 25000,
   maxChars: 12000,
   restoreForModel: true,
+};
+
+/** Index-Translate 对长输入会 30s 网关超时，必须分块；实测 800 字≈5.6s、1500 字≈10s */
+const BILIBILI_CHUNK_CHARS = 900;
+const BILIBILI_CONCURRENCY = 3;
+const BILIBILI_MAX_CHARS = 12000;
+const BILIBILI_UA = "Index-Translate-Client/1.0";
+const BILIBILI_MODELS: Record<string, string> = {
+  "2b": "Index-Translate-2B",
+  "9b": "Index-Translate-9B",
+  "35b": "Index-Translate-35B-A3B",
+  "35b-a3b": "Index-Translate-35B-A3B",
 };
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -109,7 +139,38 @@ function coerceConfig(raw: Record<string, unknown>): ThinkingZhConfig {
     typeof raw.thinkingLevel === "string" && (THINKING_LEVELS as readonly string[]).includes(raw.thinkingLevel)
       ? (raw.thinkingLevel as ThinkingLevel)
       : DEFAULTS.thinkingLevel;
-  return { enabled, model, extraPrompt, thinkingLevel: thinking, timeoutMs, maxChars, restoreForModel };
+
+  const translator: TranslatorKind = raw.translator === "pi" ? "pi" : "bilibili";
+  const rawBili = (raw.bilibili && typeof raw.bilibili === "object" ? raw.bilibili : {}) as Record<
+    string,
+    unknown
+  >;
+  const bilibili: BilibiliConfig = {
+    baseUrl:
+      typeof rawBili.baseUrl === "string" && rawBili.baseUrl.trim()
+        ? rawBili.baseUrl.trim().replace(/\/+$/, "")
+        : DEFAULTS.bilibili.baseUrl,
+    model:
+      typeof rawBili.model === "string" && rawBili.model.trim()
+        ? rawBili.model.trim()
+        : DEFAULTS.bilibili.model,
+    targetLang:
+      typeof rawBili.targetLang === "string" && rawBili.targetLang.trim()
+        ? rawBili.targetLang.trim()
+        : DEFAULTS.bilibili.targetLang,
+  };
+
+  return {
+    enabled,
+    translator,
+    bilibili,
+    model,
+    extraPrompt,
+    thinkingLevel: thinking,
+    timeoutMs,
+    maxChars,
+    restoreForModel,
+  };
 }
 
 export function loadConfig(): ThinkingZhConfig {
@@ -263,10 +324,147 @@ function buildSystemPrompt(cfg: ThinkingZhConfig): string {
   return extra ? `${BASE_PROMPT}\n\n附加要求：\n${extra}` : BASE_PROMPT;
 }
 
+/** 按段落/行切块，尽量不切断代码块；超长行硬切 */
+function splitChunks(text: string, limit: number): string[] {
+  if (text.length <= limit) return [text];
+  const parts: string[] = [];
+  let current = "";
+
+  const flush = () => {
+    if (current.trim()) parts.push(current.trim());
+    current = "";
+  };
+
+  for (const paragraph of text.split(/\n{2,}/)) {
+    const piece = paragraph.trim();
+    if (!piece) continue;
+    if (current && current.length + piece.length + 2 > limit) flush();
+    if (piece.length <= limit) {
+      current = current ? `${current}\n\n${piece}` : piece;
+      continue;
+    }
+    flush();
+    for (const line of piece.split("\n")) {
+      if (line.length > limit) {
+        flush();
+        for (let i = 0; i < line.length; i += limit) parts.push(line.slice(i, i + limit));
+        continue;
+      }
+      if (current && current.length + line.length + 1 > limit) flush();
+      current = current ? `${current}\n${line}` : line;
+    }
+  }
+  flush();
+  return parts.length ? parts : [text];
+}
+
+function buildBilibiliPrompt(text: string, cfg: ThinkingZhConfig): string {
+  const langName = cfg.bilibili.targetLang === "zh" ? "中文" : cfg.bilibili.targetLang;
+  const constraints = cfg.extraPrompt
+    .trim()
+    .split("\n")
+    .map((line) => line.trim().replace(/^\d+[.、)]\s*/, ""))
+    .filter(Boolean);
+  if (!constraints.length) {
+    return `请将以下文本翻译为${langName}，直接输出翻译结果，不要进行任何解释。\n\n${text}`;
+  }
+  const reqLines = constraints.map((line, index) => `${index + 1}. 【注意】${line}`).join("\n");
+  return [
+    `请将以下文本翻译为${langName}，并且严格遵循所有约束要求。`,
+    "",
+    "【源文】",
+    text,
+    "",
+    "【约束要求】",
+    reqLines,
+    "",
+    "只输出译文，不要有任何额外说明。",
+  ].join("\n");
+}
+
+function stripThinkTags(text: string): string {
+  let out = text;
+  if (out.includes("</think>")) out = out.split("</think>").pop() ?? out;
+  return out.replace(/^\s*<think>\s*/i, "").trim();
+}
+
+/** 调用 Index-Translate 免费公网 API（兼容 OpenAI，无需 API Key） */
+async function translateChunkBilibili(
+  text: string,
+  cfg: ThinkingZhConfig,
+  signal: AbortSignal,
+): Promise<string | null> {
+  try {
+    const res = await fetch(`${cfg.bilibili.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": BILIBILI_UA },
+      body: JSON.stringify({
+        model: cfg.bilibili.model,
+        messages: [{ role: "user", content: buildBilibiliPrompt(text, cfg) }],
+        temperature: 0,
+        max_tokens: 4096,
+        stream: false,
+        chat_template_kwargs: { enable_thinking: false },
+      }),
+      signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = data.choices?.[0]?.message?.content;
+    if (typeof content !== "string") return null;
+    const cleaned = stripThinkTags(content);
+    return cleaned || null;
+  } catch {
+    return null;
+  }
+}
+
+async function translateWithBilibili(text: string, cfg: ThinkingZhConfig): Promise<string | null> {
+  if (text.length > BILIBILI_MAX_CHARS) return null;
+  const chunks = splitChunks(text, BILIBILI_CHUNK_CHARS);
+  // 网关 30s 硬超时，单请求不能用更长的超时
+  const perChunkTimeout = Math.min(cfg.timeoutMs, 28000);
+  const results: Array<string | null> = new Array(chunks.length).fill(null);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < chunks.length) {
+      const index = cursor++;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), perChunkTimeout);
+      try {
+        results[index] = await translateChunkBilibili(chunks[index], cfg, controller.signal);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!results[index]) return; // 任何一块失败就整体保持原文
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(BILIBILI_CONCURRENCY, chunks.length) }, () => worker()),
+  );
+  if (results.some((item) => !item)) return null;
+  return results.join("\n\n");
+}
+
 /**
- * 用配置的模型翻译一段思考文本。失败返回 null（调用方保持原文）。
+ * 用配置的翻译器翻译一段思考文本。失败返回 null（调用方保持原文）。
  */
 export async function translateText(
+  ctx: ExtensionContext,
+  text: string,
+  cfg: ThinkingZhConfig,
+): Promise<string | null> {
+  if (cfg.translator === "bilibili") {
+    return translateWithBilibili(text, cfg);
+  }
+  return translateWithPiModel(ctx, text, cfg);
+}
+
+async function translateWithPiModel(
   ctx: ExtensionContext,
   text: string,
   cfg: ThinkingZhConfig,
@@ -347,12 +545,15 @@ function thinkingBlocks(message: AssistantLike): ThinkingBlock[] {
 // ---------------------------------------------------------------- 插件装配
 
 function formatStatus(cfg: ThinkingZhConfig): string {
-  const modelText = cfg.model ? `${cfg.model.provider}/${cfg.model.modelId}` : "未设置（不会翻译）";
+  const modelText = cfg.model ? `${cfg.model.provider}/${cfg.model.modelId}` : "未设置";
+  const translatorText =
+    cfg.translator === "bilibili"
+      ? `bilibili（${cfg.bilibili.model} → ${cfg.bilibili.targetLang}，${cfg.bilibili.baseUrl}）`
+      : `pi 模型（${modelText}，思考 ${cfg.thinkingLevel}）`;
   return [
     "thinking-zh 状态",
     `自动翻译: ${cfg.enabled ? "开启" : "关闭"}`,
-    `翻译模型: ${modelText}`,
-    `思考等级: ${cfg.thinkingLevel}`,
+    `翻译器: ${translatorText}`,
     `发给模型前恢复原文: ${cfg.restoreForModel ? "开启" : "关闭"}`,
     `单块字符上限: ${cfg.maxChars} · 超时: ${cfg.timeoutMs}ms`,
     `附加提示词: ${cfg.extraPrompt.trim() || "无"}`,
@@ -399,7 +600,7 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
   // 1) 消息结束后把 thinking 翻成中文，写回消息（Pi Web / TUI / 落盘都看得到）
   pi.on("message_end", async (event, ctx) => {
     const cfg = loadConfig();
-    if (!cfg.enabled || !cfg.model) return;
+    if (!cfg.enabled) return;
 
     const message = event.message as unknown as AssistantLike;
     if (message.role !== "assistant") return;
@@ -460,12 +661,17 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
 
   pi.registerCommand("thinking-zh", {
     description:
-      "思考链中文翻译（/thinking-zh [status|on|off|model <provider/id> [等级]|thinking <等级>|prompt <文本>|test|models|restore on|off|clear-cache]）",
+      "思考链中文翻译（/thinking-zh [status|on|off|bilibili <2b|9b|35b>|translator bilibili|pi|model <provider/id> [等级]|thinking <等级>|prompt <文本>|test|models|restore on|off|clear-cache]）",
     getArgumentCompletions: (prefix) => {
       const candidates = [
         "status",
         "on",
         "off",
+        "bilibili 2b",
+        "bilibili 9b",
+        "bilibili 35b",
+        "translator bilibili",
+        "translator pi",
         "model ",
         "thinking ",
         "prompt ",
@@ -516,12 +722,13 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
         const exists = ctx.modelRegistry.find(provider, modelId);
         saveConfig({
           ...cfg,
+          translator: "pi",
           model: { provider, modelId },
           thinkingLevel: (level as ThinkingLevel) ?? cfg.thinkingLevel,
         });
         ctx.ui.notify(
           exists
-            ? `思考翻译模型已设置为 ${provider}/${modelId}（思考 ${level ?? cfg.thinkingLevel}）`
+            ? `翻译器已切到 pi 模型 ${provider}/${modelId}（思考 ${level ?? cfg.thinkingLevel}）`
             : `已保存 ${provider}/${modelId}，但当前模型目录里找不到它，翻译会跳过。用 /thinking-zh models 查看可用项。`,
           exists ? "info" : "warning",
         );
@@ -551,20 +758,53 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
       }
 
       if (trimmed === "test") {
-        if (!cfg.model) {
-          ctx.ui.notify("还没设置翻译模型，先执行：/thinking-zh model <provider>/<modelId>", "warning");
-          return;
-        }
         const sample =
           "The user asked to adapt the extension to macOS. I need to check whether the global pi-web build still serves the custom thinking renderer.";
         const startedAt = Date.now();
         const out = await translateText(ctx, sample, cfg);
         const elapsed = Date.now() - startedAt;
+        const target =
+          cfg.translator === "bilibili"
+            ? `bilibili/${cfg.bilibili.model}`
+            : cfg.model
+              ? `${cfg.model.provider}/${cfg.model.modelId}`
+              : "未设置模型";
         ctx.ui.notify(
           out
-            ? `试译成功（${elapsed}ms）\n原文: ${sample}\n译文: ${out}`
-            : `试译失败（${elapsed}ms）：${cfg.model.provider}/${cfg.model.modelId} 不可用或超时，检查 provider 配置`,
+            ? `试译成功（${elapsed}ms，${target}）\n原文: ${sample}\n译文: ${out}`
+            : `试译失败（${elapsed}ms，${target}）：不可用、超时或译文不是中文`,
           out ? "info" : "error",
+        );
+        return;
+      }
+
+      if (trimmed.startsWith("bilibili")) {
+        const arg = trimmed.slice(8).trim().toLowerCase();
+        if (!arg) {
+          ctx.ui.notify(
+            `Index-Translate 当前: ${cfg.bilibili.model}\n用法：/thinking-zh bilibili <2b|9b|35b>\n（免费公网 API，无需 API Key）`,
+            "info",
+          );
+          return;
+        }
+        const modelName = BILIBILI_MODELS[arg];
+        if (!modelName) {
+          ctx.ui.notify("可用值：/thinking-zh bilibili 2b | 9b | 35b", "warning");
+          return;
+        }
+        const updated = saveConfig({ ...cfg, translator: "bilibili", bilibili: { ...cfg.bilibili, model: modelName } });
+        ctx.ui.notify(`翻译器已切到 bilibili Index-Translate（${updated.bilibili.model}）`, "info");
+        return;
+      }
+
+      if (trimmed === "translator bilibili" || trimmed === "translator pi") {
+        const kind = trimmed.endsWith("pi") ? "pi" : "bilibili";
+        const updated = saveConfig({ ...cfg, translator: kind });
+        ctx.ui.notify(
+          kind === "bilibili"
+            ? `翻译器已切到 bilibili Index-Translate（${updated.bilibili.model}）`
+            : `翻译器已切到 pi 模型${updated.model ? `（${updated.model.provider}/${updated.model.modelId}）` : "（未设置模型，需 /thinking-zh model …）"}`,
+          "info",
         );
         return;
       }
@@ -595,7 +835,7 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
       }
 
       ctx.ui.notify(
-        "用法：/thinking-zh [status | on | off | model <provider/id> [思考等级] | thinking <等级> | prompt <内容> | test | models | restore on|off | clear-cache]",
+        "用法：/thinking-zh [status | on | off | bilibili <2b|9b|35b> | translator bilibili|pi | model <provider/id> [思考等级] | thinking <等级> | prompt <内容> | test | models | restore on|off | clear-cache]",
         "info",
       );
     },

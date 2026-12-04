@@ -14,7 +14,10 @@
 ├── features/
 │   ├── thinking-zh.ts               # 思考链自动译中（/thinking-zh）
 │   ├── usage-report.ts              # /usage-report 用量看板生成 + 服务拉起
-│   └── usage-report-server.ts       # 独立后台 HTTP 服务（127.0.0.1:30142）
+│   ├── usage-report-server.ts       # 独立后台 HTTP 服务（127.0.0.1:30142）
+│   └── bg-jobs.ts                   # 后台命令看板（/jobs）
+├── tests/
+│   └── bg-jobs.test.ts              # node --test（Node 24 原生跑 TS）
 └── scripts/
     └── sync-to-global.mjs           # （Windows 遗留）同步定制 pi-web 构建，macOS 用不到
 ```
@@ -91,10 +94,61 @@
 - 拉起后台服务 `http://127.0.0.1:30142/`（detached，空闲 10 分钟退出；`PI_USAGE_REPORT_PORT` 可覆盖）
 - 页面包含按模型堆叠柱状图 / 折线图、模型汇总表、20 周热力图、请求明细（搜索 / 排序 / 分页 / 导出 CSV）
 
+### 3. `/jobs` —— 后台命令看板
+
+解决「起过 `pnpm dev &`，过一会儿就不知道它还在不在、日志在哪」的问题。
+
+**pi-web 底部每个未结束的后台命令是一个可点击 tab**（pi 的 widget，key 就是 tab 文案），
+点开显示命令、PID、端口、日志路径和最近 18 行输出；全部结束后 tab 消失。
+底部状态条同时有一个 `▶ N 个后台命令` 按钮，点一下等于执行 `/jobs`。
+
+| 来源 | 能拿到什么 | 说明 |
+| --- | --- | --- |
+| 受管（tracked） | PID、退出码、完整输出 | bash 工具里以 `&` 结尾的命令会被自动改写：输出重定向到 `~/.pi/agent/bg-jobs/<sessionId>/<id>.log` 并回显 PID |
+| 收养（adopted） | PID、监听端口、cwd、存活时长 | 每 6s 扫描 `ps` + `lsof`，收养 cwd 在本会话目录下的 dev 类进程（pnpm/npm/yarn/bun dev、vite、next、uvicorn、spring-boot:run…）；输出无法回溯捕获 |
+
+命令：
+
+- `/jobs`：列出所有已登记任务（运行中 + 刚退出）
+- `/jobs 1`：看 1 号任务的最近输出
+- `/jobs kill 1`：结束该任务及其整棵子进程树（会弹确认）
+- `/jobs clean`：清掉已退出任务和它们的日志文件
+
+配置：`~/.pi/agent/bg-jobs.json`（不存在时用默认值）
+
+```json
+{
+  "enabled": true,
+  "tickMs": 1500,
+  "scanMs": 6000,
+  "tailLines": 18,
+  "adoptScan": true
+}
+```
+
+行为边界：
+
+- 已退出任务在 tab 上停留 20s（`✓`/`✗` + 退出码）后自动移除，日志文件一并删除。
+- 收养只认「cwd 落在会话目录内」的进程，拿不到 cwd 就不收养，避免误杀别人的进程；
+  子进程交给父进程代表（`pnpm dev → vite → esbuild` 只显示一条，端口从子进程提上来）。
+- pi-web 的 widget 状态靠 `/api/agent/<id>` 同步，**tab 内容延迟最多 15s** 刷新，不是实时 tail。
+- 受管改写只处理「以单个 `&` 结尾」的命令；`(pnpm dev >/tmp/x.log 2>&1 &)` 这类带括号/重定向的写法走收养，
+  所以看得到端口但没有输出。
+- Windows 下不做进程扫描，只统计受管任务。
+- 状态条按钮用的是 pi-web 的 `command:<斜杠命令>` 约定：`setStatus` 的 key 写成 `command:/jobs`，
+  pi-web 会把它渲染成可点击的按钮；TUI 里只是普通状态文本。
+
 ## 历史说明
 
 旧版本依赖 `F:\code\pi-web` 的定制前端来渲染「中文 / 原文」切换，那套只在 Windows 开发机上存在。
 macOS 版本改为扩展内翻译，`scripts/sync-to-global.mjs`（指向 `F:\code\pi-web`）已无用途，保留仅供参考。
+
+## 测试
+
+```bash
+cd ~/.pi/pi-packages/pi-personal
+node --test tests/*.test.ts      # 需要 Node >= 22.18（原生类型剥离）
+```
 
 ## 修改后如何生效
 

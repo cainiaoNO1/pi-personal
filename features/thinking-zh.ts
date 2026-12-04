@@ -57,6 +57,8 @@ export interface ThinkingZhConfig {
 
 const CONFIG_FILE = "thinking-zh.json";
 const CACHE_FILE = "thinking-zh-cache.jsonl";
+const LOG_FILE = "thinking-zh.log";
+const VERSION = "1.3.1";
 const CACHE_MAX_LINES = 5000;
 const CACHE_KEEP_LINES = 2000;
 
@@ -105,6 +107,21 @@ const BASE_PROMPT = [
   "4. 术语保留英文原词（token、cache、session、commit 等）。",
   "5. 不要增删信息，不要替用户下结论。",
 ].join("\n");
+
+// ---------------------------------------------------------------- 诊断日志
+
+function logLine(message: string) {
+  try {
+    const path = join(getAgentDir(), LOG_FILE);
+    mkdirSync(dirname(path), { recursive: true });
+    if (existsSync(path) && statSync(path).size > 512 * 1024) {
+      writeFileSync(path, "", "utf8");
+    }
+    appendFileSync(path, `${new Date().toISOString()} ${message}\n`, "utf8");
+  } catch {
+    /* 日志失败不影响主流程 */
+  }
+}
 
 // ---------------------------------------------------------------- 配置
 
@@ -393,7 +410,7 @@ async function translateChunkBilibili(
   text: string,
   cfg: ThinkingZhConfig,
   signal: AbortSignal,
-): Promise<string | null> {
+): Promise<{ text: string | null; error?: string }> {
   try {
     const res = await fetch(`${cfg.bilibili.baseUrl}/chat/completions`, {
       method: "POST",
@@ -408,26 +425,31 @@ async function translateChunkBilibili(
       }),
       signal,
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { text: null, error: `HTTP ${res.status}` };
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
     const content = data.choices?.[0]?.message?.content;
-    if (typeof content !== "string") return null;
+    if (typeof content !== "string") return { text: null, error: "no content field" };
     const cleaned = stripThinkTags(content);
-    return cleaned || null;
-  } catch {
-    return null;
+    return { text: cleaned || null, error: cleaned ? undefined : "empty after strip" };
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "unknown";
+    return { text: null, error: name === "AbortError" ? "timeout" : `fetch error: ${name}` };
   }
 }
 
 async function translateWithBilibili(text: string, cfg: ThinkingZhConfig): Promise<string | null> {
-  if (text.length > BILIBILI_MAX_CHARS) return null;
+  if (text.length > BILIBILI_MAX_CHARS) {
+    logLine(`skip bilibili: ${text.length} chars > ${BILIBILI_MAX_CHARS}`);
+    return null;
+  }
   const chunks = splitChunks(text, BILIBILI_CHUNK_CHARS);
   // 网关 30s 硬超时，单请求不能用更长的超时
   const perChunkTimeout = Math.min(cfg.timeoutMs, 28000);
   const results: Array<string | null> = new Array(chunks.length).fill(null);
   let cursor = 0;
+  let failure = "";
 
   const worker = async () => {
     while (cursor < chunks.length) {
@@ -435,7 +457,9 @@ async function translateWithBilibili(text: string, cfg: ThinkingZhConfig): Promi
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), perChunkTimeout);
       try {
-        results[index] = await translateChunkBilibili(chunks[index], cfg, controller.signal);
+        const result = await translateChunkBilibili(chunks[index], cfg, controller.signal);
+        results[index] = result.text;
+        if (!result.text) failure = `chunk ${index} (${chunks[index].length} chars): ${result.error}`;
       } finally {
         clearTimeout(timer);
       }
@@ -443,10 +467,18 @@ async function translateWithBilibili(text: string, cfg: ThinkingZhConfig): Promi
     }
   };
 
+  const startedAt = Date.now();
   await Promise.all(
     Array.from({ length: Math.min(BILIBILI_CONCURRENCY, chunks.length) }, () => worker()),
   );
-  if (results.some((item) => !item)) return null;
+  const elapsed = Date.now() - startedAt;
+  if (results.some((item) => !item)) {
+    logLine(
+      `fail bilibili: ${text.length} chars, ${chunks.length} chunks, ${elapsed}ms, ${failure}`,
+    );
+    return null;
+  }
+  logLine(`ok bilibili: ${text.length} chars, ${chunks.length} chunks, ${elapsed}ms`);
   return results.join("\n\n");
 }
 
@@ -469,9 +501,15 @@ async function translateWithPiModel(
   text: string,
   cfg: ThinkingZhConfig,
 ): Promise<string | null> {
-  if (!cfg.model) return null;
+  if (!cfg.model) {
+    logLine("fail pi: no model configured");
+    return null;
+  }
   const model = ctx.modelRegistry.find(cfg.model.provider, cfg.model.modelId);
-  if (!model) return null;
+  if (!model) {
+    logLine(`fail pi: model not found ${cfg.model.provider}/${cfg.model.modelId}`);
+    return null;
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
@@ -507,9 +545,13 @@ async function translateWithPiModel(
       .trim();
     if (!out) return null;
     const cleaned = stripFence(out);
-    if (!cleaned || !isMostlyChinese(cleaned)) return null;
+    if (!cleaned || !isMostlyChinese(cleaned)) {
+      logLine(`fail pi: output not Chinese (${out.length} chars)`);
+      return null;
+    }
     return cleaned;
-  } catch {
+  } catch (error) {
+    logLine(`fail pi: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   } finally {
     clearTimeout(timer);
@@ -594,7 +636,11 @@ function updateStatusBar(ctx: ExtensionContext, cfg: ThinkingZhConfig) {
 
 export function thinkingZhExtension(pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
-    updateStatusBar(ctx, loadConfig());
+    const cfg = loadConfig();
+    logLine(
+      `session_start v${VERSION} translator=${cfg.translator} model=${cfg.translator === "bilibili" ? cfg.bilibili.model : `${cfg.model?.provider}/${cfg.model?.modelId}`} enabled=${cfg.enabled}`,
+    );
+    updateStatusBar(ctx, cfg);
   });
 
   // 1) 消息结束后把 thinking 翻成中文，写回消息（Pi Web / TUI / 落盘都看得到）
@@ -616,7 +662,16 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
         block.thinking.length <= cfg.maxChars &&
         !isMostlyChinese(block.thinking),
     );
-    if (!targets.length) return;
+    if (!targets.length) {
+      logLine(
+        `skip message_end: ${blocks.length} thinking block(s), none eligible (${blocks.map((b) => b.thinking.length).join("/")} chars)`,
+      );
+      return;
+    }
+
+    logLine(
+      `translate start: ${targets.length} block(s), ${targets.reduce((sum, b) => sum + b.thinking.length, 0)} chars, translator=${cfg.translator}`,
+    );
 
     const translated = await Promise.all(
       targets.map(async (block) => ({ block, text: await translateText(ctx, block.thinking, cfg) })),
@@ -631,6 +686,7 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
       return { ...(block as object), thinking: hit.text };
     });
     if (!changed) return;
+    logLine(`translate applied: ${translated.filter((item) => item.text).length} block(s)`);
     return { message: { ...(message as object), content } as never };
   });
 

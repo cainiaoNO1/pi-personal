@@ -99,3 +99,21 @@ macOS 版本改为扩展内翻译，`scripts/sync-to-global.mjs`（指向 `F:\co
 ## 修改后如何生效
 
 扩展在会话创建时加载：改动 `features/*.ts` 后，**新建会话**即生效；已开着的旧会话需点「设置 → 插件 → 重新加载会话」或重启 pi-web。
+
+## 排障日志
+
+翻译失败不再静默：所有决策和失败原因写入 `~/.pi/agent/thinking-zh.log`（超过 512KB 自动清空）。
+
+```bash
+tail -20 ~/.pi/agent/thinking-zh.log
+```
+
+常见行：
+
+- `session_start v1.3.1 translator=bilibili model=...` —— 说明该会话已加载新代码
+- `skip message_end: N thinking block(s), none eligible (...)` —— 都已中文或超长，按设计跳过
+- `ok bilibili: 1200 chars, 2 chunks, 3100ms` —— 翻译成功
+- `fail bilibili: 5955 chars, 7 chunks, 28000ms, chunk 3 (...): timeout` —— 分块超时，整块保留原文
+- `fail pi: ...` —— 使用 pi 模型后端时的失败原因
+
+**没有 `session_start` 行 = 该会话还在用旧代码**（扩展在会话启动时加载，运行中的会话不会热更新），重新加载会话即可。

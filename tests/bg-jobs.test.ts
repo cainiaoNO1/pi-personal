@@ -16,12 +16,15 @@ import {
   collectTree,
   DEFAULT_CONFIG,
   formatDuration,
+  isRunnableState,
+  isSameLiveProcess,
   parseCwds,
   parseElapsed,
   parseExitMarker,
   parseListeningPorts,
   parsePidLine,
   parsePs,
+  parseProcStates,
   parseStdioLogs,
   pickAdoptable,
   PID_MARKER,
@@ -72,7 +75,7 @@ test("parseElapsed 解析 ps 的 etime", () => {
 
 test("parsePs 忽略表头与异常行", () => {
   const rows = parsePs(
-    ["  101     1 12:34 node /a/vite.js", "  102   101     08 sleep 99", "garbage"].join("\n"),
+    ["  101     1 Ss 12:34 node /a/vite.js", "  102   101 S     08 sleep 99", "garbage"].join("\n"),
   );
   assert.equal(rows.length, 2);
   assert.equal(rows[0].pid, 101);
@@ -164,12 +167,12 @@ test("BgJobsBoard：受管任务从启动到结束（真实进程）", async () 
 test("pickAdoptable：只收养会话目录下的 dev 进程，且子进程交给父进程", () => {
   const rows = parsePs(
     [
-      `  200     1  3:00 node /proj/h5/node_modules/vite/bin/vite.js --host 0.0.0.0`,
-      `  201   200  2:59 node /proj/h5/node_modules/.bin/esbuild --service=0.21`,
-      `  202     1  1:00 pnpm dev --port 9999`,
-      `  203  ${process.pid}    10 node /proj/h5/dev-server.mjs`,
-      `  204     1  5:00 node /usr/local/bin/chrome-devtools-mcp@latest`,
-      `  205     1  7:00 python3 -m uvicorn app:app --reload`,
+      `  200     1 SN  3:00 node /proj/h5/node_modules/vite/bin/vite.js --host 0.0.0.0`,
+      `  201   200 SN  2:59 node /proj/h5/node_modules/.bin/esbuild --service=0.21`,
+      `  202     1 SN  1:00 pnpm dev --port 9999`,
+      `  203  ${process.pid} SN    10 node /proj/h5/dev-server.mjs`,
+      `  204     1 SN  5:00 node /usr/local/bin/chrome-devtools-mcp@latest`,
+      `  205     1 SN  7:00 python3 -m uvicorn app:app --reload`,
     ].join("\n"),
   );
 
@@ -201,9 +204,10 @@ test("pickAdoptable：只收养会话目录下的 dev 进程，且子进程交�
 
   // 子进程的监听端口提升给父进程
   const chain = parsePs(
-    ["  300     1  9:00 pnpm dev --host 127.0.0.1 --port 5273", "  301   300  8:58 node /proj/h5/node_modules/vite/bin/vite.js"].join(
-      "\n",
-    ),
+    [
+      "  300     1 SN  9:00 pnpm dev --host 127.0.0.1 --port 5273",
+      "  301   300 SN  8:58 node /proj/h5/node_modules/vite/bin/vite.js",
+    ].join("\n"),
   );
   const chainPicked = pickAdoptable(chain, {
     selfPid: process.pid,
@@ -353,8 +357,8 @@ test("dedupeAdopted：父子进程只保留最外层", async () => {
       startedAt: Date.now(), source: "adopted",
     });
     board.dedupeAdopted([
-      { pid: 1001, ppid: 1, elapsedMs: 0, command: "pnpm dev" },
-      { pid: 1002, ppid: 1001, elapsedMs: 0, command: "vite" },
+      { pid: 1001, ppid: 1, stat: "SN", elapsedMs: 0, command: "pnpm dev" },
+      { pid: 1002, ppid: 1001, stat: "SN", elapsedMs: 0, command: "vite" },
     ]);
     assert.equal(board.all().length, 1);
     assert.equal(board.all()[0].id, parent.id);
@@ -370,4 +374,101 @@ test("shortLabel：pnpm dev:mock / node 路径形式正常", () => {
     shortLabel("node /Users/ymj/.nvm/versions/node/v24.22.3/bin/pnpm dev:mock --port 5199"),
     "pnpm dev:mock",
   );
+});
+
+test("isRunnableState / parseProcStates：zombie 与 stopped 不算存活", () => {
+  assert.equal(isRunnableState("Ss"), true);
+  assert.equal(isRunnableState("R"), true);
+  assert.equal(isRunnableState("SN"), true);
+  assert.equal(isRunnableState("Z"), false);
+  assert.equal(isRunnableState("Z+"), false);
+  assert.equal(isRunnableState("T"), false);
+
+  const states = parseProcStates(
+    ["  101 Ss 12:34", "  102 Z     08", "  103 T     02:00", "  104 SN 1-02:03:04"].join("\n"),
+  );
+  assert.equal(states.get(101)?.stat, "Ss");
+  assert.equal(isRunnableState(states.get(102)!.stat), false);
+  assert.equal(states.get(104)?.elapsedMs, 86_400_000 + 2 * 3_600_000 + 3 * 60_000 + 4_000);
+});
+
+test("isSameLiveProcess：zombie、pid 复用、进程已停一律判为不同进程", () => {
+  const now = 1_800_000_000_000;
+  const job = { pid: 1234, startedAt: now - 120_000 }; // 已跑 2 分钟
+  assert.equal(isSameLiveProcess(job, { stat: "SN", elapsedMs: 120_000 }, now), true);
+  assert.equal(isSameLiveProcess(job, { stat: "SN", elapsedMs: 119_000 }, now), true); // 1s 误差
+  assert.equal(isSameLiveProcess(job, { stat: "Z", elapsedMs: 120_000 }, now), false); // zombie
+  assert.equal(isSameLiveProcess(job, { stat: "T", elapsedMs: 120_000 }, now), false); // stopped
+  assert.equal(isSameLiveProcess(job, { stat: "SN", elapsedMs: 5_000 }, now), false); // pid 复用
+  assert.equal(isSameLiveProcess(job, undefined, now), false); // 进程不存在
+});
+
+test("BgJobsBoard：停止与 pid 复用的任务在 refresh 时立即清理", async () => {
+  const stateDir = await mkdtemp(path.join(tmpdir(), "pi-bg-stale-"));
+  const { writeFile } = await import("node:fs/promises");
+  const widgets = new Map<string, string[] | undefined>();
+  const ui: BgJobsUi = {
+    setStatus: () => undefined,
+    setWidget: (key, lines) => widgets.set(key, lines),
+    notify: () => undefined,
+  };
+  const board = new BgJobsBoard(
+    { ...DEFAULT_CONFIG, adoptScan: false },
+    ui,
+    process.cwd(),
+    "stale",
+    stateDir,
+  );
+  await board.start();
+  try {
+    // 三条历史残留：一条 zombie、一条 pid 被新进程复用、一条真的还在跑（用当前 pid）
+    const stopped = board.register({
+      id: "s1", pid: 91_001, label: "vite stopped", command: "vite", cwd: process.cwd(),
+      startedAt: Date.now() - 120_000, source: "adopted",
+    });
+    const reused = board.register({
+      id: "s2", pid: 91_002, label: "pnpm reused", command: "pnpm dev", cwd: process.cwd(),
+      startedAt: Date.now() - 3_600_000, source: "adopted",
+    });
+    assert.equal(board.running().length, 2);
+
+    // 伪造 ps 输出：91001=Z、91002=刚启动 3s（复用），都不该算活着
+    const now = Date.now();
+    assert.equal(isSameLiveProcess(stopped, { stat: "Z", elapsedMs: 120_000 }, now), false);
+    assert.equal(isSameLiveProcess(reused, { stat: "SN", elapsedMs: 3_000 }, now), false);
+    board.stop();
+    await new Promise((resolve) => setTimeout(resolve, 100)); // 等 stop() 里的异步 persist 完成
+
+    // 落盘一条「已过期退出」的历史任务，再恢复时应被直接丢弃
+    await writeFile(
+      path.join(stateDir, "stale.json"),
+      JSON.stringify({
+        sessionId: "stale",
+        cwd: process.cwd(),
+        jobs: [
+          {
+            id: "old1", pid: 91_003, label: "old vite", command: "vite", cwd: process.cwd(),
+            startedAt: now - 3_600_000, source: "adopted", status: "exited",
+            exitedAt: now - 60_000, exitCode: 0,
+          },
+        ],
+      }),
+    );
+    const board2 = new BgJobsBoard(
+      { ...DEFAULT_CONFIG, adoptScan: false },
+      ui,
+      process.cwd(),
+      "stale", // 与上面 board 同一个 stateFile
+      stateDir,
+    );
+    await board2.start();
+    try {
+      assert.equal(board2.all().length, 0, "已过期退出的历史任务不应恢复");
+    } finally {
+      board2.stop();
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  } finally {
+    void widgets;
+  }
 });

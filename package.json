@@ -1,6 +1,6 @@
 {
   "name": "pi-thinking-zh",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "自用扩展合集：思考链自动译中（/thinking-zh）+ token 用量看板（/usage-report）+ 后台命令看板（/jobs）",
   "keywords": [
     "pi-package",

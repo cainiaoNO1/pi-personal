@@ -72,7 +72,7 @@ const MAX_PANEL_LINES = 26;
 /** 超过这个大小的日志不再读取，避免把 GB 级构建日志读进内存 */
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 /** 已退出任务在 tab 上保留的时间 */
-const EXITED_LINGER_MS = 20_000;
+const EXITED_LINGER_MS = 2_000;
 /** pending 超过这个时间没等到 tool_result 就丢弃 */
 const PENDING_TTL_MS = 10 * 60 * 1000;
 
@@ -150,20 +150,23 @@ export interface ProcessRow {
   ppid: number;
   /** 已运行毫秒数（来自 ps 的 etime） */
   elapsedMs: number;
+  /** ps 的状态字段（S/R/Z/T…） */
+  stat: string;
   command: string;
 }
 
-/** 解析 `ps -Ao pid=,ppid=,etime=,command=` */
+/** 解析 `ps -Ao pid=,ppid=,stat=,etime=,command=` */
 export function parsePs(text: string): ProcessRow[] {
   const rows: ProcessRow[] = [];
   for (const line of text.split("\n")) {
-    const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
+    const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/);
     if (!match) continue;
     rows.push({
       pid: Number(match[1]),
       ppid: Number(match[2]),
-      elapsedMs: parseElapsed(match[3]),
-      command: match[4],
+      stat: match[3],
+      elapsedMs: parseElapsed(match[4]),
+      command: match[5],
     });
   }
   return rows;
@@ -248,6 +251,39 @@ export function parseStdioLogs(text: string): Map<number, string[]> {
     }
   }
   return result;
+}
+
+/** ps 的进程状态：真正活着（排除 zombie / 停止 / 僵死） */
+export function isRunnableState(state: string): boolean {
+  // Z=defunct/zombie, T=stopped, X=dead；这些都不算「后台命令还在跑」
+  return !/^[ZTX]/.test(state.trim().toUpperCase());
+}
+
+/** 解析 `ps -Ao pid=,stat=,etime=`：pid → {stat, elapsedMs} */
+export function parseProcStates(text: string): Map<number, { stat: string; elapsedMs: number }> {
+  const result = new Map<number, { stat: string; elapsedMs: number }>();
+  for (const line of text.split("\n")) {
+    const match = line.match(/^\s*(\d+)\s+(\S+)\s+(\S+)/);
+    if (!match) continue;
+    result.set(Number(match[1]), { stat: match[2], elapsedMs: parseElapsed(match[3]) });
+  }
+  return result;
+}
+
+/**
+ * 判断一个已登记的 job 是否仍是「原来那个进程」。
+ * 仅 pid 存活不够：macOS 的 zombie 仍能被 kill -0 命中，pid 也可能被复用。
+ * 三重校验：pid 在 ps 里、状态可运行、实际运行时长与 startedAt 大致吻合。
+ */
+export function isSameLiveProcess(
+  job: Pick<BgJob, "pid" | "startedAt">,
+  proc: { stat: string; elapsedMs: number } | undefined,
+  now = Date.now(),
+): boolean {
+  if (!proc || !isRunnableState(proc.stat)) return false;
+  const expected = now - job.startedAt;
+  // etime 精度到秒；允许 5s 误差（时钟漂移 + 取整）。pid 复用时长度差会非常大。
+  return Math.abs(proc.elapsedMs - expected) < 5_000;
 }
 
 /** 形如 `3m12s` / `1h05m` / `8s` */
@@ -339,6 +375,7 @@ export function pickAdoptable(rows: ProcessRow[], context: AdoptContext): AdoptC
       row.pid !== context.selfPid &&
       !ownTree.has(row.pid) &&
       !context.knownPids.has(row.pid) &&
+      isRunnableState(row.stat) &&
       looksLikeDevServer(row.command),
   );
   const candidatePids = new Set(candidates.map((row) => row.pid));
@@ -716,21 +753,33 @@ export class BgJobsBoard {
   async refresh(): Promise<void> {
     if (this.disposed) return;
 
+    const now = Date.now();
+
     // 1. 存活检测 + 退出状态
+    //    用 ps 批量取真实状态：kill(pid,0) 会把 zombie 和 pid 复用误判为「还在跑」，
+    //    必须同时校验 stat 和 etime 才能及时发现后台命令已经停止。
+    const jobPids = Array.from(this.jobs.values())
+      .filter((job) => job.status === "running")
+      .map((job) => job.pid);
+    let procStates = new Map<number, { stat: string; elapsedMs: number }>();
+    if (jobPids.length > 0) {
+      procStates = parseProcStates(
+        await run("ps", ["-o", "pid=,stat=,etime=", "-p", jobPids.join(",")]),
+      );
+    }
     for (const job of Array.from(this.jobs.values())) {
-      if (job.status === "running" && !isAlive(job.pid)) {
+      if (job.status === "running" && !isSameLiveProcess(job, procStates.get(job.pid), now)) {
         job.status = "exited";
-        job.exitedAt = Date.now();
+        job.exitedAt = now;
         job.exitCode = await this.detectExitCode(job);
         this.rekey(job);
       }
-      if (job.status === "exited" && Date.now() - (job.exitedAt ?? 0) > EXITED_LINGER_MS) {
+      if (job.status === "exited" && now - (job.exitedAt ?? 0) > EXITED_LINGER_MS) {
         this.drop(job);
       }
     }
 
     // 2. 清理超时的 pending（命令被中断/没回显 PID）
-    const now = Date.now();
     for (const [id, pending] of Array.from(this.pending.entries())) {
       if (now - pending.startedAt > PENDING_TTL_MS) this.pending.delete(id);
     }
@@ -790,7 +839,7 @@ export class BgJobsBoard {
 
   private async scanProcesses(): Promise<void> {
     if (process.platform === "win32") return;
-    const rows = parsePs(await run("ps", ["-Ao", "pid=,ppid=,etime=,command="]));
+    const rows = parsePs(await run("ps", ["-Ao", "pid=,ppid=,stat=,etime=,command="]));
     if (rows.length === 0) return;
 
     this.dedupeAdopted(rows);
@@ -1019,12 +1068,26 @@ export class BgJobsBoard {
     try {
       const raw = await fs.readFile(this.stateFile, "utf8");
       const parsed = JSON.parse(raw) as { jobs?: BgJob[] };
+      // 一次性取真实进程状态：zombie / pid 复用都要在恢复时就识别出来
+      const pids = (parsed.jobs ?? [])
+        .filter((job) => job?.status === "running" && job?.pid)
+        .map((job) => job.pid);
+      const states = pids.length > 0
+        ? parseProcStates(await run("ps", ["-o", "pid=,stat=,etime=", "-p", pids.join(",")]))
+        : new Map<number, { stat: string; elapsedMs: number }>();
+      const now = Date.now();
       for (const job of parsed.jobs ?? []) {
         if (!job?.pid) continue;
+        // 已退出且已超过停留时间的任务不再恢复
+        if (job.status === "exited" && now - (job.exitedAt ?? 0) > EXITED_LINGER_MS) continue;
         const restored: BgJob = {
           ...job,
-          status: job.status === "running" && isAlive(job.pid) ? "running" : "exited",
+          status:
+            job.status === "running" && isSameLiveProcess(job, states.get(job.pid), now)
+              ? "running"
+              : "exited",
         };
+        if (restored.status === "exited") restored.exitedAt = restored.exitedAt ?? now;
         this.jobs.set(restored.id, restored);
         const numericId = Number(restored.id.replace(/^j/, ""));
         if (Number.isFinite(numericId)) this.counter = Math.max(this.counter, numericId);

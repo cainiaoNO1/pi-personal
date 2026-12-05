@@ -105,7 +105,7 @@
 | 来源 | 能拿到什么 | 说明 |
 | --- | --- | --- |
 | 受管（tracked） | PID、退出码、完整输出 | bash 工具里以 `&` 结尾的命令会被自动改写：输出重定向到 `~/.pi/agent/bg-jobs/<sessionId>/<id>.log` 并回显 PID |
-| 收养（adopted） | PID、监听端口、cwd、存活时长 | 每 6s 扫描 `ps` + `lsof`，收养 cwd 在本会话目录下的 dev 类进程（pnpm/npm/yarn/bun dev、vite、next、uvicorn、spring-boot:run…）；输出无法回溯捕获 |
+| 收养（adopted） | PID、监听端口、cwd、存活时长、**日志**（当进程有重定向到文件时） | 每 6s 扫描 `ps` + `lsof`，收养 cwd 在本会话目录下的 dev 类进程（pnpm/npm/yarn/bun dev、vite、next、uvicorn、spring-boot:run…）；再用 `lsof -d 1,2` 探测 stdout/stderr 指向的日志文件，读到什么就显示什么 |
 
 命令：
 
@@ -128,7 +128,9 @@
 
 行为边界：
 
-- 已退出任务在 tab 上停留 20s（`✓`/`✗` + 退出码）后自动移除，日志文件一并删除。
+- 已退出任务在 tab 上停留 20s（`✓`/`✗` + 退出码）后自动移除。**受管任务的日志会被删除；收养任务读的是用户自己的日志文件，永远不会删。**
+- pnpm → vite → esbuild 这类父子链只显示最外层一个 tab（新扫描和已登记任务都会去重）。
+- 收养进程若没有把输出重定向到文件（stdout 接 /dev/null 或 pipe），面板只能显示「找不到输出文件」，这类输出无从回溯。
 - 收养只认「cwd 落在会话目录内」的进程，拿不到 cwd 就不收养，避免误杀别人的进程；
   子进程交给父进程代表（`pnpm dev → vite → esbuild` 只显示一条，端口从子进程提上来）。
 - pi-web 的 widget 状态靠 `/api/agent/<id>` 同步，**tab 内容延迟最多 15s** 刷新，不是实时 tail。

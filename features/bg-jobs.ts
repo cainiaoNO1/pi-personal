@@ -215,6 +215,41 @@ export function parseCwds(text: string): Map<number, string> {
   return result;
 }
 
+/**
+ * 解析 `lsof -a -p <pid> -d 1,2 -Ffn`：返回 pid → stdout/stderr 指向的普通文件路径。
+ *
+ * 被收养的外部进程拿不到启动命令里的重定向写法，但可以从它打开的文件描述符
+ * 反推出日志在哪（nohup ... >/tmp/x.log 2>&1 这种）。
+ * 排除 /dev/null、pipe、socket 等非普通文件。
+ */
+export function parseStdioLogs(text: string): Map<number, string[]> {
+  const result = new Map<number, string[]>();
+  let currentPid: number | null = null;
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    if (line.startsWith("p")) {
+      currentPid = Number(line.slice(1)) || null;
+      continue;
+    }
+    if (line.startsWith("n") && currentPid !== null) {
+      const name = line.slice(1);
+      if (
+        !name.startsWith("/") ||
+        name === "/dev/null" ||
+        name.startsWith("/dev/") ||
+        name.startsWith("/System/") ||
+        name.includes(" (deleted)")
+      ) {
+        continue;
+      }
+      const list = result.get(currentPid) ?? [];
+      if (!list.includes(name)) list.push(name);
+      result.set(currentPid, list);
+    }
+  }
+  return result;
+}
+
 /** 形如 `3m12s` / `1h05m` / `8s` */
 export function formatDuration(ms: number): string {
   const totalSeconds = Math.floor(Math.max(0, ms) / 1000);
@@ -382,7 +417,7 @@ export function shortLabel(command: string): string {
   if (/^(pnpm|npm|yarn|bun)$/.test(head)) {
     const sub = normalized
       .slice(1)
-      .find((token) => /^(run|dev|start|serve|preview|watch)$/.test(token));
+      .find((token) => /^(run|dev|start|serve|preview|watch)(:.*)?$/.test(token));
     return sub ? `${head} ${sub}` : head;
   }
   if (/^(docker|docker-compose)$/.test(head)) {
@@ -655,7 +690,25 @@ export class BgJobsBoard {
       this.published.delete(job.widgetKey);
     }
     this.jobs.delete(job.id);
-    if (job.logPath) void fs.rm(job.logPath, { force: true }).catch(() => undefined);
+    // 只删自己写的日志；收养任务的日志是用户自己的（如 /private/tmp/bi-dev.log），绝不能删
+    if (job.source === "tracked" && job.logPath) {
+      void fs.rm(job.logPath, { force: true }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * 批量探测 pid 的 stdout/stderr 日志文件（外部进程的输出回溯）。
+   * 只探测还在运行的 pid；失败时静默返回空。
+   */
+  private async probeLogs(pids: number[]): Promise<Map<number, string>> {
+    const result = new Map<number, string>();
+    const alive = pids.filter((pid) => isAlive(pid));
+    if (alive.length === 0) return result;
+    const text = await run("lsof", ["-a", "-p", alive.join(","), "-d", "1,2", "-Ffn"]);
+    for (const [pid, paths] of parseStdioLogs(text)) {
+      if (paths.length > 0) result.set(pid, paths[0]);
+    }
+    return result;
   }
 
   // ---- 刷新循环 ---------------------------------------------------------
@@ -688,6 +741,18 @@ export class BgJobsBoard {
       await this.scanProcesses();
     }
 
+    // 4. 补全收养任务的日志路径（含刚恢复的旧会话：pid 还在就能探测到）
+    const needLog = this.all().filter(
+      (job) => job.source === "adopted" && !job.logPath && job.status === "running",
+    );
+    if (needLog.length > 0) {
+      const logs = await this.probeLogs(needLog.map((job) => job.pid));
+      for (const job of needLog) {
+        const logPath = logs.get(job.pid);
+        if (logPath) job.logPath = logPath;
+      }
+    }
+
     await this.publish();
     await this.persist();
   }
@@ -706,11 +771,29 @@ export class BgJobsBoard {
     return parseExitMarker(await readLogTail(job.logPath)) ?? undefined;
   }
 
+  /** 已登记的收养任务若互为父子，只保留最外层（pnpm dev → vite 只留 pnpm） */
+  private dedupeAdopted(rows: ProcessRow[]): void {
+    const parentOf = new Map(rows.map((row) => [row.pid, row.ppid]));
+    const adopted = this.all().filter((job) => job.source === "adopted");
+    const adoptedPids = new Set(adopted.map((job) => job.pid));
+    for (const job of adopted) {
+      let current = parentOf.get(job.pid);
+      for (let guard = 0; current && guard < 64; guard += 1) {
+        if (adoptedPids.has(current)) {
+          this.drop(job);
+          break;
+        }
+        current = parentOf.get(current);
+      }
+    }
+  }
+
   private async scanProcesses(): Promise<void> {
     if (process.platform === "win32") return;
     const rows = parsePs(await run("ps", ["-Ao", "pid=,ppid=,etime=,command="]));
     if (rows.length === 0) return;
 
+    this.dedupeAdopted(rows);
     const knownPids = new Set(Array.from(this.jobs.values()).map((job) => job.pid));
     const rough = pickAdoptable(rows, {
       selfPid: process.pid,
@@ -730,14 +813,17 @@ export class BgJobsBoard {
     const realCwds = new Map<number, string>();
     for (const [pid, cwd] of cwds) realCwds.set(pid, await this.realpathCached(cwd));
 
-    for (const candidate of pickAdoptable(rows, {
+    const finalCandidates = pickAdoptable(rows, {
       selfPid: process.pid,
       cwd: this.realCwd,
       knownPids,
       cwds: realCwds,
       ports,
       filterByCwd: true,
-    })) {
+    });
+    // 一次性探测所有新候选的 stdout/stderr 日志文件
+    const logs = await this.probeLogs(finalCandidates.map((item) => item.pid));
+    for (const candidate of finalCandidates) {
       this.register({
         id: this.nextId(),
         pid: candidate.pid,
@@ -746,6 +832,7 @@ export class BgJobsBoard {
         cwd: candidate.cwd,
         startedAt: Date.now() - candidate.elapsedMs,
         port: candidate.port,
+        logPath: logs.get(candidate.pid),
         source: "adopted",
       });
     }
@@ -806,8 +893,15 @@ export class BgJobsBoard {
       `#${job.id} ${stripAnsi(job.command).trim()}`,
       `pid ${job.pid} · ${stateText}${portText}`,
     ];
-    if (job.source === "adopted") head.push(`外部启动（输出未捕获）· ${job.cwd}`);
-    else if (job.logPath) head.push(`日志 ${job.logPath}`);
+    if (job.source === "adopted") {
+      head.push(
+        job.logPath
+          ? `外部启动 · 日志 ${job.logPath}`
+          : `外部启动（找不到输出文件）· ${job.cwd}`,
+      );
+    } else if (job.logPath) {
+      head.push(`日志 ${job.logPath}`);
+    }
     head.push("─".repeat(20));
 
     let body: string[];
@@ -816,7 +910,7 @@ export class BgJobsBoard {
       body = text.trim() ? tailLines(text, this.config.tailLines) : ["(暂无输出)"];
     } else {
       body = [
-        "输出未捕获：该进程不是本扩展启动的。",
+        "输出未捕获：该进程不是本扩展启动的，也没重定向到文件。",
         `结束它：/jobs kill ${job.id}`,
       ];
     }

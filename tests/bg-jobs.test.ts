@@ -22,6 +22,7 @@ import {
   parseListeningPorts,
   parsePidLine,
   parsePs,
+  parseStdioLogs,
   pickAdoptable,
   PID_MARKER,
   planBackgroundLaunch,
@@ -267,4 +268,106 @@ test("BgJobsBoard：已退出任务会换 tab 并带退出码", async () => {
     board.stop();
     await rm(stateDir, { recursive: true, force: true });
   }
+});
+
+test("parseStdioLogs：只认真实文件，排除 /dev/null / pipe / 已删除", () => {
+  const text = [
+    "p38610",
+    "f1",
+    "n/private/tmp/bi-dev.log",
+    "f2",
+    "n/private/tmp/bi-dev.log",
+    "p999",
+    "f1",
+    "n/dev/null",
+    "f2",
+    "npipe:[12345]",
+    "p888",
+    "f1",
+    "n/tmp/gone.log (deleted)",
+  ].join("\n");
+  const logs = parseStdioLogs(text);
+  assert.deepEqual(logs.get(38610), ["/private/tmp/bi-dev.log"]);
+  assert.equal(logs.has(999), false);
+  assert.equal(logs.has(888), false);
+});
+
+test("收养任务：能读到外部命令重定向的日志文件", async () => {
+  const stateDir = await mkdtemp(path.join(tmpdir(), "pi-bg-adopt-log-"));
+  const logPath = path.join(stateDir, "external.log");
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(logPath, "  VITE v6 ready\n  Local: http://localhost:5199/\n");
+
+  const widgets = new Map<string, string[] | undefined>();
+  const ui: BgJobsUi = {
+    setStatus: () => undefined,
+    setWidget: (key, lines) => widgets.set(key, lines),
+    notify: () => undefined,
+  };
+  const board = new BgJobsBoard(
+    { ...DEFAULT_CONFIG, adoptScan: false, tailLines: 5 },
+    ui,
+    process.cwd(),
+    "adopt-log",
+    stateDir,
+  );
+  await board.start();
+  try {
+    const job = board.register({
+      id: "a1",
+      pid: process.pid, // 存活，refresh 会去探测；这里 lsof 查到的是本测试的 fd，不依赖结果
+      label: "vite mock",
+      command: "vite --mode mock --port 5199",
+      cwd: process.cwd(),
+      startedAt: Date.now() - 60_000,
+      logPath,
+      source: "adopted",
+    });
+    await board.refresh();
+    const lines = widgets.get(job.widgetKey!);
+    assert.ok(lines);
+    assert.ok(lines.some((line) => line.includes("VITE v6 ready")), "面板应显示日志内容");
+    assert.ok(lines.some((line) => line.includes("外部启动 · 日志")), "应标注日志来自外部进程");
+    assert.ok(lines.some((line) => line.includes("5199")), "应显示端口");
+  } finally {
+    board.stop();
+    // 收养任务的日志不能被 board 删掉
+    const { access } = await import("node:fs/promises");
+    await access(logPath);
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("dedupeAdopted：父子进程只保留最外层", async () => {
+  const stateDir = await mkdtemp(path.join(tmpdir(), "pi-bg-dedupe-"));
+  const ui: BgJobsUi = { setStatus: () => undefined, setWidget: () => undefined, notify: () => undefined };
+  const board = new BgJobsBoard(DEFAULT_CONFIG, ui, process.cwd(), "dedupe", stateDir);
+  await board.start();
+  try {
+    const parent = board.register({
+      id: "p1", pid: 1001, label: "pnpm dev", command: "pnpm dev", cwd: process.cwd(),
+      startedAt: Date.now(), source: "adopted",
+    });
+    board.register({
+      id: "p2", pid: 1002, label: "vite", command: "vite", cwd: process.cwd(),
+      startedAt: Date.now(), source: "adopted",
+    });
+    board.dedupeAdopted([
+      { pid: 1001, ppid: 1, elapsedMs: 0, command: "pnpm dev" },
+      { pid: 1002, ppid: 1001, elapsedMs: 0, command: "vite" },
+    ]);
+    assert.equal(board.all().length, 1);
+    assert.equal(board.all()[0].id, parent.id);
+  } finally {
+    board.stop();
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("shortLabel：pnpm dev:mock / node 路径形式正常", () => {
+  assert.equal(shortLabel("pnpm dev:mock --port 5199"), "pnpm dev:mock");
+  assert.equal(
+    shortLabel("node /Users/ymj/.nvm/versions/node/v24.22.3/bin/pnpm dev:mock --port 5199"),
+    "pnpm dev:mock",
+  );
 });
